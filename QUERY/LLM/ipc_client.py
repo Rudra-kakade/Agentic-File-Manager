@@ -1,5 +1,5 @@
 """
-sentinel-query: IPC client for the shared Unix socket wire protocol.
+sentinel-query: IPC client for the shared TCP wire protocol.
 
 Wire protocol (identical across all sentinel services):
   [ 4-byte little-endian uint32  length of UTF-8 JSON payload ]
@@ -46,7 +46,7 @@ class IpcClient:
 
     Example
     ───────
-        client = IpcClient("/run/sentinel/daemon.sock")
+        client = IpcClient("127.0.0.1:19410")
         await client.connect()
         resp = await client.send_recv({"type": "graph_query", ...})
         await client.close()
@@ -55,8 +55,12 @@ class IpcClient:
     _MAX_BACKOFF = 30.0
     _INITIAL_BACKOFF = 0.5
 
-    def __init__(self, socket_path: str) -> None:
-        self._path = socket_path
+    def __init__(self, address: str) -> None:
+        self._address = address
+        # Parse "host:port" format
+        host, port_str = address.rsplit(":", 1)
+        self._host = host
+        self._port = int(port_str)
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._lock = asyncio.Lock()
@@ -67,19 +71,26 @@ class IpcClient:
     # ------------------------------------------------------------------
 
     async def connect(self) -> None:
-        """Open the Unix socket connection.  Retries with back-off on failure."""
-        while True:
+        """Open the TCP connection.  Retries with back-off on failure, up to 3 times."""
+        attempts = 0
+        while attempts < 3:
+            attempts += 1
             try:
-                self._reader, self._writer = await asyncio.open_unix_connection(
-                    self._path
+                self._reader, self._writer = await asyncio.wait_for(
+                    asyncio.open_connection(self._host, self._port),
+                    timeout=3.0,  # fail fast — don't block the query pipeline
                 )
                 self._backoff = self._INITIAL_BACKOFF
-                logger.debug("Connected to %s", self._path)
+                logger.debug("Connected to %s", self._address)
                 return
-            except (ConnectionRefusedError, FileNotFoundError, OSError) as exc:
+            except (ConnectionRefusedError, OSError, asyncio.TimeoutError) as exc:
+                if attempts >= 3:
+                    logger.error("Failed to connect to %s after 3 attempts", self._address)
+                    raise ConnectionError(f"Failed to connect to {self._address}") from exc
+                    
                 logger.warning(
                     "Cannot connect to %s (%s); retrying in %.1f s …",
-                    self._path, exc, self._backoff,
+                    self._address, exc, self._backoff,
                 )
                 await asyncio.sleep(self._backoff)
                 self._backoff = min(self._backoff * 2, self._MAX_BACKOFF)
@@ -107,7 +118,12 @@ class IpcClient:
         Send *payload* and return the parsed response dict.
 
         Automatically reconnects if the connection was lost.
+        Backoff is reset at the start of each call so accumulated failures
+        from previous queries don't add delay to new ones.
         """
+        # Reset backoff so stale exponential state from prior failures
+        # doesn't make this fresh call wait 30 s before even trying.
+        self._backoff = self._INITIAL_BACKOFF
         async with self._lock:
             for attempt in range(2):
                 if not self.is_connected:
@@ -118,7 +134,7 @@ class IpcClient:
                 except (ConnectionResetError, BrokenPipeError, OSError) as exc:
                     logger.warning(
                         "Connection to %s lost (%s); reconnecting …",
-                        self._path, exc,
+                        self._address, exc,
                     )
                     await self.close()
                     if attempt == 1:
@@ -148,7 +164,7 @@ class IpcClient:
 
 class DaemonClient(IpcClient):
     """
-    Client for sentinel-daemon (/run/sentinel/daemon.sock).
+    Client for sentinel-daemon (127.0.0.1:19410).
 
     The daemon handles two request types:
       • GraphQuery   — returns a list of file paths matching a timestamp range
@@ -226,7 +242,7 @@ class DaemonClient(IpcClient):
 
 class VectorStoreClient(IpcClient):
     """
-    Client for sentinel-vectorstore (/run/sentinel/vectorstore.sock).
+    Client for sentinel-vectorstore (127.0.0.1:19412).
     """
 
     async def search(
@@ -265,7 +281,7 @@ class VectorStoreClient(IpcClient):
 
 class EmbeddingClient(IpcClient):
     """
-    Client for sentinel-embedding (/run/sentinel/embedding.sock).
+    Client for sentinel-embedding (127.0.0.1:19411).
 
     The query server needs to embed the `semantic_query` string into a
     384-dim vector before passing it to the vector store.

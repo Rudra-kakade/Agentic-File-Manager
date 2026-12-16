@@ -1,18 +1,23 @@
 # sentinel-daemon.toml
-# Default configuration — copy to /etc/sentinel/daemon.toml for production.
+# Default configuration — copy to C:\ProgramData\SentinelAI\config\daemon.toml for production.
+# On Linux: copy to /etc/sentinel/daemon.toml
 
 # Paths to monitor.
-# Use mount-point roots for fanotify (it marks entire mounts).
-watch_paths = ["/home", "/var/projects"]
+# Windows: watches user directories
+# Linux: watches mount-point roots for inotify
+watch_paths = ["C:\\Users"]
 
 # Kùzu graph database directory
-graph_db_path = "/var/sentinel/graph"
+graph_db_path = "C:\\ProgramData\\SentinelAI\\graph"
 
 # Tantivy BM25 index directory
-tantivy_index_path = "/var/sentinel/tantivy"
+tantivy_index_path = "C:\\ProgramData\\SentinelAI\\tantivy"
 
-# Unix domain socket — query engine connects here
-ipc_socket_path = "/run/sentinel/daemon.sock"
+# TCP address for daemon IPC server
+ipc_address = "127.0.0.1:19410"
+
+# TCP address for the embedding engine
+embedding_address = "127.0.0.1:19411"
 
 # Pause background embedding when system CPU exceeds this %
 cpu_threshold_pct = 15.0

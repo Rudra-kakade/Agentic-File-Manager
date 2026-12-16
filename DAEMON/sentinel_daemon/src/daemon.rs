@@ -102,12 +102,24 @@ pub struct BulkIndexConfig {
 
 impl Default for BulkIndexConfig {
     fn default() -> Self {
+        let (default_watch, default_state) = if cfg!(windows) {
+            (
+                vec![dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from(r"C:\Users"))],
+                std::path::PathBuf::from(r"C:\ProgramData\SentinelAI\state\bulk_index.json"),
+            )
+        } else {
+            (
+                vec![
+                    PathBuf::from("/home"),
+                    PathBuf::from("/root"),
+                ],
+                PathBuf::from("/var/sentinel/state/bulk_index.json"),
+            )
+        };
+
         Self {
-            watch_paths: vec![
-                PathBuf::from("/home"),
-                PathBuf::from("/root"),
-            ],
-            state_path: PathBuf::from("/var/sentinel/state/bulk_index.json"),
+            watch_paths: default_watch,
+            state_path: default_state,
             batch_size: 64,
             governor_poll_interval: Duration::from_millis(500),
             skip_extensions: [

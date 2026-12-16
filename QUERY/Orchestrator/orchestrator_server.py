@@ -2,8 +2,8 @@
 sentinel-query: Orchestrator server.
 
 This is the single front door the UI (Phase 10) talks to.  It wraps the full
-pipeline — translation → embedding → three-tier retrieval — behind one Unix
-socket with a clean request/response protocol.
+pipeline — translation → embedding → three-tier retrieval — behind one TCP
+connection with a clean request/response protocol.
 
 Wire protocol (same length-prefixed JSON as all sentinel services)
 ──────────────────────────────────────────────────────────────────
@@ -53,7 +53,7 @@ import logging
 import os
 import signal
 import struct
-import time
+import sys
 from typing import Optional
 
 from .config import QueryConfig
@@ -96,7 +96,7 @@ async def _write_frame(writer: asyncio.StreamWriter, payload: dict) -> None:
 
 class OrchestratorServer:
     """
-    Asyncio Unix socket server wrapping the full retrieval pipeline.
+    Asyncio TCP server wrapping the full retrieval pipeline.
 
     Lifecycle
     ─────────
@@ -126,26 +126,24 @@ class OrchestratorServer:
     # ------------------------------------------------------------------
 
     async def _run(self) -> None:
-        # Connect to all downstream services.
-        await self._orchestrator.connect()
-
         socket_path = self._config.server.socket_path
-        if os.path.exists(socket_path):
-            os.unlink(socket_path)
-        os.makedirs(os.path.dirname(socket_path), exist_ok=True)
+        host, port_str = socket_path.rsplit(":", 1)
+        port = int(port_str)
 
-        self._server = await asyncio.start_unix_server(
+        self._server = await asyncio.start_server(
             self._handle_connection,
-            path=socket_path,
+            host=host,
+            port=port,
         )
-        os.chmod(socket_path, 0o660)
 
         loop = asyncio.get_running_loop()
         stop_event = asyncio.Event()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop_event.set)
+        if sys.platform != "win32":
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, stop_event.set)
+        # On Windows, Ctrl+C is handled by asyncio.run()
 
-        logger.info("sentinel-orchestrator listening on %s", socket_path)
+        logger.info("sentinel-orchestrator listening on %s:%d", host, port)
 
         async with self._server:
             await stop_event.wait()
@@ -162,7 +160,7 @@ class OrchestratorServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        peer = writer.get_extra_info("peername", "<unix>")
+        peer = writer.get_extra_info("peername", "<tcp>")
         logger.debug("New connection from %s", peer)
         try:
             while True:
@@ -193,11 +191,17 @@ class OrchestratorServer:
         k = int(req.get("k", _DEFAULT_K))
         k = max(1, min(k, _MAX_K))
 
+        file_types = req.get("fileTypes")
+        explicit_ft: Optional[str] = None
+        if isinstance(file_types, list) and file_types:
+            explicit_ft = str(file_types[0])
+
         # ── Run the full pipeline ─────────────────────────────────────────
         result_set = await self._orchestrator.query(
             nl_query=query.strip(),
             now_ts=now_ts,
             k=k,
+            explicit_file_type=explicit_ft,
         )
         return result_set.to_dict()
 
@@ -218,7 +222,7 @@ def main() -> None:
         description="SentinelAI orchestrator — full NL → file retrieval pipeline"
     )
     parser.add_argument("--model-path", help="Path to Llama-3 8B GGUF file")
-    parser.add_argument("--socket-path", help="Unix socket to listen on")
+    parser.add_argument("--socket-address", help="TCP address to listen on (host:port)")
     parser.add_argument("--log-level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args()
@@ -228,8 +232,8 @@ def main() -> None:
     config = QueryConfig()
     if args.model_path:
         config.model.model_path = args.model_path
-    if args.socket_path:
-        config.server.socket_path = args.socket_path
+    if args.socket_address:
+        config.server.socket_path = args.socket_address
 
     OrchestratorServer(config).start()
 

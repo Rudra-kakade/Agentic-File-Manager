@@ -1,0 +1,4 @@
+[console_scripts]
+sentinel-download = download_model:main
+sentinel-embedding = engine:main
+sentinel-vectorstore = vector_store:main

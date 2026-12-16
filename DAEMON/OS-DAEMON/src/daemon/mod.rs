@@ -2,7 +2,7 @@
 //
 // Top-level module for the daemon subsystems (fanotify listener + embedder worker).
 
-pub mod fanotify;
+pub mod watcher;
 pub mod embedder;
 
 use std::path::PathBuf;

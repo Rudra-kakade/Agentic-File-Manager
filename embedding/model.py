@@ -73,7 +73,7 @@ class EmbeddingModel:
         providers.append("CPUExecutionProvider")
 
         self._session = ort.InferenceSession(onnx_path, providers=providers)
-        print(f"[embedding] using provider: {self.session.get_providers()[0]}")
+        print(f"[embedding] using provider: {self._session.get_providers()[0]}")
         
         log.info("ONNX session loaded: %s", onnx_path)
 

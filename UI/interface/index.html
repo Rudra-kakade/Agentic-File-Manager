@@ -132,6 +132,15 @@
     }
 
     .status-dot.inactive { background: var(--text-3); }
+    .status-dot.error { background: var(--red); }
+    .status-dot.error::after {
+      content: '';
+      position: absolute;
+      inset: -3px;
+      border-radius: 50%;
+      background: var(--red);
+      opacity: 0.25;
+    }
 
     @keyframes pulse-dot {
       0%, 100% { transform: scale(1); opacity: 0.25; }
@@ -1286,21 +1295,19 @@
       <div class="brand-name">SENTINEL<span>AI</span></div>
     </div>
 
-    <div class="titlebar-status">
-      <div class="status-dot active" title="Daemon running"></div>
-      <div class="status-dot active" title="Embedding engine running"></div>
-      <div class="status-dot idle" title="Indexing in progress"></div>
-      <div class="status-dot active" title="Orchestrator running"></div>
+    <div class="titlebar-status" id="titlebar-dots">
+      <div class="status-dot inactive" id="dot-daemon" title="Daemon (port 19410)"></div>
+      <div class="status-dot inactive" id="dot-orchestrator" title="Orchestrator (port 19413)"></div>
     </div>
 
     <div class="titlebar-sep"></div>
 
-    <div class="titlebar-meta" id="cpu-status">CPU <span id="cpu-val">8</span>% · MEM <span id="mem-val">1.4</span>GB</div>
+    <div class="titlebar-meta" id="cpu-status">CPU <span id="cpu-val">--</span>% · MEM <span id="mem-val">--</span>GB</div>
 
     <div class="titlebar-sep"></div>
 
     <div class="titlebar-meta">
-      <span id="file-count-meta">847,293</span> files indexed
+      <span id="file-count-meta">--</span> files indexed
     </div>
 
     <div class="titlebar-spacer"></div>
@@ -1397,18 +1404,18 @@
       </div>
 
       <!-- Indexing Progress Bar -->
-      <div id="index-bar">
+      <div id="index-bar" style="display:none">
         <div class="index-header">
           <div class="index-title">
             <div class="index-spinner"></div>
             BULK INDEXING
           </div>
           <div class="index-nums">
-            <span id="index-done">847,293</span> / <span>1,000,000</span>
+            <span id="index-done">0</span> / <span id="index-total">0</span>
           </div>
         </div>
         <div class="index-progress-track">
-          <div class="index-progress-fill" id="index-progress" style="width:84.7%"></div>
+          <div class="index-progress-fill" id="index-progress" style="width:0%"></div>
         </div>
       </div>
     </div>
@@ -1577,13 +1584,13 @@
           <div>
             <div class="settings-row-label">Indexed vectors</div>
           </div>
-          <div style="font-family:var(--mono);font-size:12px;color:var(--text-1)">847,293</div>
+          <div id="vs-indexed-count" style="font-family:var(--mono);font-size:12px;color:var(--text-1)">--</div>
         </div>
         <div class="settings-row">
           <div>
             <div class="settings-row-label">Deleted (pending compaction)</div>
           </div>
-          <div style="font-family:var(--mono);font-size:12px;color:var(--text-1)">3.1%</div>
+          <div id="vs-deleted-pct" style="font-family:var(--mono);font-size:12px;color:var(--text-1)">0.0%</div>
         </div>
         <div class="settings-row">
           <div>
@@ -1598,19 +1605,19 @@
         <div style="display:grid;gap:6px">
           <div class="path-item" style="justify-content:space-between">
             <span style="font-family:var(--mono);font-size:11px;color:var(--text-1)">sentinel-vectorstore</span>
-            <span style="font-family:var(--mono);font-size:10px;color:var(--green)">● running</span>
+            <span id="svc-vectorstore" style="font-family:var(--mono);font-size:10px;color:var(--text-2)">● checking</span>
           </div>
           <div class="path-item" style="justify-content:space-between">
             <span style="font-family:var(--mono);font-size:11px;color:var(--text-1)">sentinel-embedding</span>
-            <span style="font-family:var(--mono);font-size:10px;color:var(--green)">● running</span>
+            <span id="svc-embedding" style="font-family:var(--mono);font-size:10px;color:var(--text-2)">● checking</span>
           </div>
           <div class="path-item" style="justify-content:space-between">
             <span style="font-family:var(--mono);font-size:11px;color:var(--text-1)">sentinel-daemon</span>
-            <span style="font-family:var(--mono);font-size:10px;color:var(--green)">● running</span>
+            <span id="svc-daemon" style="font-family:var(--mono);font-size:10px;color:var(--text-2)">● checking</span>
           </div>
           <div class="path-item" style="justify-content:space-between">
             <span style="font-family:var(--mono);font-size:11px;color:var(--text-1)">sentinel-orchestrator</span>
-            <span style="font-family:var(--mono);font-size:10px;color:var(--amber)">● indexing</span>
+            <span id="svc-orchestrator" style="font-family:var(--mono);font-size:10px;color:var(--text-2)">● checking</span>
           </div>
         </div>
       </div>
@@ -1639,31 +1646,8 @@
 
 </div><!-- end #app -->
 
+<script src="sentinel-ipc-client.js"></script>
 <script>
-// ── Mock Data ──────────────────────────────────────────────────────────
-const MOCK_RESULTS = {
-  "Find the PDF I edited last week about HDFS": [
-    { name: "hdfs-architecture-v3.pdf", path: "~/Documents/Infra/Hadoop", ext: "pdf", icon: "📄", age: "3 days ago", score: 0.93, tier: 1, size: "2.1 MB", modified: "2026-03-19 14:22", created: "2026-01-05 09:11", snippet: "The Hadoop Distributed File System (HDFS) is designed to store very large data sets reliably, and to stream those data sets at high bandwidth to user applications. HDFS is highly fault-tolerant and is deployed on low-cost hardware. HDFS provides high throughput access to application data..." },
-    { name: "hdfs-block-replication.pdf", path: "~/Documents/Infra/Hadoop", ext: "pdf", icon: "📄", age: "5 days ago", score: 0.87, tier: 1, size: "856 KB", modified: "2026-03-17 10:08", created: "2025-11-12 16:30", snippet: "Block replication in HDFS ensures data durability across node failures. The default replication factor of 3 places one replica on the local node, one on a different rack, and one on yet another rack..." },
-    { name: "hadoop-cluster-notes.docx", path: "~/Notes/Engineering", ext: "docx", icon: "📝", age: "1 week ago", score: 0.71, tier: 1, size: "124 KB", modified: "2026-03-15 08:45", created: "2025-09-01 11:20", snippet: "Meeting notes: Cluster capacity planning for Q2 2026. HDFS utilization currently at 68%. Proposal to add 12 DataNodes at 16TB each — total headroom extended to 14 months at current growth rate..." },
-    { name: "namenode-ha-setup.md", path: "~/Projects/infra-docs", ext: "code", icon: "📋", age: "2 weeks ago", score: 0.64, tier: 2, size: "18 KB", modified: "2026-03-08 17:30", created: "2025-10-22 09:00", snippet: "## NameNode HA with ZooKeeper Automatic Failover\n\nThis guide covers configuring Active/Standby NameNode pairs using ZKFailoverController (ZKFC). Prerequisites: ZooKeeper ensemble of ≥3 nodes, shared storage (QJM recommended)..." },
-  ],
-  "Python scripts with database connections": [
-    { name: "db_migration.py", path: "~/Projects/backend/scripts", ext: "code", icon: "🐍", age: "2 days ago", score: 0.91, tier: 1, size: "8.3 KB", modified: "2026-03-20 16:50", created: "2025-12-01 09:00", snippet: "import psycopg2\nfrom contextlib import contextmanager\n\n@contextmanager\ndef get_connection(dsn: str):\n    conn = psycopg2.connect(dsn)\n    try:\n        yield conn\n        conn.commit()\n    except Exception:\n        conn.rollback()\n        raise\n    finally:\n        conn.close()" },
-    { name: "analytics_etl.py", path: "~/Projects/data-pipeline", ext: "code", icon: "🐍", age: "4 days ago", score: 0.88, tier: 1, size: "22 KB", modified: "2026-03-18 11:20", created: "2025-08-15 14:00", snippet: "SQLAlchemy ORM-based ETL pipeline for analytics warehouse ingestion. Connects to PostgreSQL source and ClickHouse destination. Supports incremental loads via watermark column tracking..." },
-    { name: "redis_cache.py", path: "~/Projects/backend/utils", ext: "code", icon: "🐍", age: "1 week ago", score: 0.76, tier: 1, size: "3.1 KB", modified: "2026-03-14 09:30", created: "2025-11-20 10:45", snippet: "Redis connection pool with automatic retry and circuit breaker. Uses hiredis for faster parsing. Supports both sync and async contexts via threading.local() for pool isolation..." },
-  ],
-  "Invoices from March 2024": [
-    { name: "Invoice_INV-2024-0312_Acme.pdf", path: "~/Documents/Finance/2024/Q1", ext: "pdf", icon: "📄", age: "1 year ago", score: 0.95, tier: 1, size: "234 KB", modified: "2024-03-12 09:15", created: "2024-03-12 09:15", snippet: "INVOICE #INV-2024-0312 · Acme Corp · Amount Due: $12,450.00 · Due Date: April 11, 2024 · Services: Software development consulting (160 hrs @ $75/hr), server infrastructure setup..." },
-    { name: "Invoice_INV-2024-0328_Beta.pdf", path: "~/Documents/Finance/2024/Q1", ext: "pdf", icon: "📄", age: "1 year ago", score: 0.92, tier: 1, size: "198 KB", modified: "2024-03-28 14:30", created: "2024-03-28 14:30", snippet: "INVOICE #INV-2024-0328 · Beta Solutions GmbH · Amount Due: €8,200.00 · Due Date: April 27, 2024 · Line items: API integration work, testing and QA, documentation..." },
-    { name: "expenses-march-2024.xlsx", path: "~/Documents/Finance/2024/Q1", ext: "xlsx", icon: "📊", age: "1 year ago", score: 0.79, tier: 1, size: "45 KB", modified: "2024-04-01 10:00", created: "2024-03-01 08:00", snippet: "Monthly expense ledger March 2024 — 43 line items. Categories: Software (23%), Travel (18%), Contractors (51%), Office (8%). Total: $31,820. Reconciled against bank statement..." },
-  ],
-  "Architecture diagrams for the auth service": [
-    { name: "auth-service-overview.pdf", path: "~/Projects/auth-service/docs", ext: "pdf", icon: "📄", age: "10 days ago", score: 0.89, tier: 1, size: "1.4 MB", modified: "2026-03-12 15:00", created: "2025-06-15 11:00", snippet: "Authentication service architecture: OAuth 2.0 + PKCE flow with JWT access tokens (15min TTL) and opaque refresh tokens stored in Redis with 30-day sliding expiry. Token rotation on each refresh..." },
-    { name: "auth-flow-diagram.png", path: "~/Projects/auth-service/docs/assets", ext: "img", icon: "🖼️", age: "10 days ago", score: 0.84, tier: 1, size: "892 KB", modified: "2026-03-12 14:55", created: "2025-07-02 09:30", snippet: "Image file — OCR extracted: Authorization Code Flow diagram. Client → Authorization Server → Resource Owner → Client. Steps: 1. Client requests auth code 2. User authenticates and consents..." },
-    { name: "session-management-rfc.md", path: "~/Projects/auth-service/docs", ext: "code", icon: "📋", age: "3 weeks ago", score: 0.72, tier: 2, size: "28 KB", modified: "2026-03-01 16:20", created: "2025-08-10 10:00", snippet: "RFC: Stateless session management via signed JWT claims. Decision: Hybrid model — JWT for resource servers, session cookies for web clients. Rationale: cookie-based sessions enable instant revocation..." },
-  ],
-};
 
 const FILE_ICONS = {
   pdf: { cls: 'pdf', emoji: '📄' },
@@ -1700,31 +1684,22 @@ searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && selectedIndex >= 0) { openFile(); }
 });
 
-function runSearch(query) {
+async function runSearch(query) {
   currentQuery = query;
 
-  // Find best mock match
-  let results = null;
-  for (const [key, val] of Object.entries(MOCK_RESULTS)) {
-    if (query.toLowerCase().split(' ').some(w => w.length > 3 && key.toLowerCase().includes(w))) {
-      results = val; break;
+  try {
+    const req = { query, k: 20 };
+    if (activeFilter !== 'all') {
+      req.fileTypes = [activeFilter];
     }
+    const res = await sentinel.search(req);
+    currentResults = res.results || [];
+    renderResults(currentResults, res.queryMs || 0);
+  } catch (err) {
+    console.error(err);
+    showToast('Search failed: ' + err.message, 'error');
+    showEmpty();
   }
-
-  if (!results) {
-    // fuzzy fallback — return random subset
-    const allResults = Object.values(MOCK_RESULTS).flat();
-    results = allResults.sort(() => Math.random() - 0.5).slice(0, 3).map(r => ({...r, score: Math.random() * 0.4 + 0.4}));
-  }
-
-  // Apply file type filter
-  if (activeFilter !== 'all') {
-    results = results.filter(r => r.ext === activeFilter || (activeFilter === 'docx' && r.ext === 'docx'));
-  }
-
-  const elapsed = Math.floor(Math.random() * 120 + 40);
-  currentResults = results;
-  renderResults(results, elapsed);
 }
 
 function runDemo(q) {
@@ -1774,21 +1749,25 @@ function renderResults(results, ms) {
   container.innerHTML = '';
 
   results.forEach((r, i) => {
-    const iconInfo = FILE_ICONS[r.ext] || FILE_ICONS.txt;
-    const tierCls = `tier-${r.tier}`;
-    const tierLabel = r.tier === 1 ? 'GRAPH+VEC' : r.tier === 2 ? 'VEC' : 'BM25';
+    const ext = r.extension || r.ext || 'txt';
+    const iconInfo = FILE_ICONS[ext] || FILE_ICONS.txt;
+    const tier = (r.tier === 'graph+vector') ? 1 : (r.tier === 'vector' ? 2 : 3);
+    const tierCls = `tier-${tier}`;
+    const tierLabel = tier === 1 ? 'GRAPH+VEC' : tier === 2 ? 'VEC' : 'BM25';
     const scorePct = Math.round(r.score * 100);
 
+    const displayName = r.name || r.filename || r.path.split(/[\\/]/).pop() || 'Untitled';
+    const displayAge  = r.age || '';
     const el = document.createElement('div');
     el.className = 'result-item';
     el.style.animationDelay = `${i * 60}ms`;
     el.innerHTML = `
       <div class="file-icon ${iconInfo.cls}">${iconInfo.emoji}</div>
       <div class="result-body">
-        <div class="result-name">${highlightQuery(r.name, currentQuery)}</div>
+        <div class="result-name">${highlightQuery(displayName, currentQuery)}</div>
         <div class="result-path">${r.path}</div>
         <div class="result-footer">
-          <div class="result-age">${r.age}</div>
+          <div class="result-age">${displayAge}</div>
           <div class="result-tier ${tierCls}">${tierLabel}</div>
           <div class="result-score">
             <div class="score-bar"><div class="score-fill" style="width:${scorePct}%"></div></div>
@@ -1803,12 +1782,21 @@ function renderResults(results, ms) {
   selectResult(0);
 }
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 function highlightQuery(text, query) {
-  if (!query) return text;
-  const words = query.split(' ').filter(w => w.length > 3);
-  let result = text;
+  const safeText = escapeHtml(text);
+  if (!query || !safeText) return safeText;
+  const words = query.split(/\s+/).filter(w => w.length > 2);
+  let result = safeText;
   words.forEach(w => {
-    const re = new RegExp(`(${w})`, 'gi');
+    const escaped = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(${escaped})`, 'gi');
     result = result.replace(re, '<mark>$1</mark>');
   });
   return result;
@@ -1834,32 +1822,33 @@ function renderPreview(file) {
   body.style.display = 'flex';
   body.classList.remove('hidden');
 
-  const iconInfo = FILE_ICONS[file.ext] || FILE_ICONS.txt;
+  const ext = file.extension || file.ext || 'txt';
+  const iconInfo = FILE_ICONS[ext] || FILE_ICONS.txt;
   const previewIcon = document.getElementById('preview-icon');
   previewIcon.textContent = iconInfo.emoji;
   previewIcon.className = `preview-file-icon file-icon ${iconInfo.cls}`;
-  document.getElementById('preview-name').textContent = file.name;
-  document.getElementById('preview-path').textContent = `${file.path}/${file.name}`;
-  document.getElementById('confirm-path-label').textContent = `${file.path}/${file.name}`;
+  document.getElementById('preview-name').textContent = file.name || file.filename || 'Unknown';
+  document.getElementById('preview-path').textContent = file.path;
+  document.getElementById('confirm-path-label').textContent = file.path;
 
   const content = document.getElementById('preview-content');
   content.innerHTML = `
     <div class="meta-grid">
       <div class="meta-card">
         <div class="meta-label">Size</div>
-        <div class="meta-value">${file.size}</div>
+        <div class="meta-value">${file.sizeBytes ? (file.sizeBytes / 1024).toFixed(1) + ' KB' : file.size || 'Unknown'}</div>
       </div>
       <div class="meta-card">
         <div class="meta-label">Modified</div>
-        <div class="meta-value">${file.modified}</div>
+        <div class="meta-value">${file.modified_ts ? new Date(file.modified_ts * 1000).toLocaleString() : file.modified || file.age || 'Unknown'}</div>
       </div>
       <div class="meta-card">
         <div class="meta-label">Created</div>
-        <div class="meta-value">${file.created}</div>
+        <div class="meta-value">${file.createdAt ? new Date(file.createdAt * 1000).toLocaleString() : file.created || 'Unknown'}</div>
       </div>
       <div class="meta-card">
         <div class="meta-label">Similarity Score</div>
-        <div class="meta-value highlight">${file.score.toFixed(3)}</div>
+        <div class="meta-value highlight">${file.score ? file.score.toFixed(3) : 0}</div>
       </div>
     </div>
 
@@ -1909,27 +1898,78 @@ function handleSettingsOverlayClick(e) {
   if (e.target === document.getElementById('settings-overlay')) toggleSettings();
 }
 
-function removePath(el) {
-  el.closest('.path-item').remove();
-  showToast('Path removed', 'info');
+let watchPaths = [];
+
+async function loadSettings() {
+  try {
+    watchPaths = await window.__sentinelBridge.getWatchPaths();
+    renderWatchPaths();
+  } catch(e) { console.error('Failed to load settings', e); }
 }
 
-function addPath() {
-  const path = prompt('Enter directory path to watch:');
-  if (!path) return;
+function renderWatchPaths() {
   const list = document.getElementById('path-list');
-  const item = document.createElement('div');
-  item.className = 'path-item';
-  item.innerHTML = `<span style="font-size:12px">📁</span><span class="path-item-text">${path}</span><span class="path-remove" onclick="removePath(this)">✕</span>`;
-  list.appendChild(item);
-  showToast(`Now watching ${path}`, 'success');
+  list.innerHTML = '';
+  watchPaths.forEach(p => {
+    const item = document.createElement('div');
+    item.className = 'path-item';
+    item.innerHTML = `<span style="font-size:12px">📁</span><span class="path-item-text">${p}</span><span class="path-remove" onclick="removePath('${p.replace(/\\/g, '\\\\')}')">✕</span>`;
+    list.appendChild(item);
+  });
+}
+
+async function removePath(p) {
+  const prev = [...watchPaths];
+  watchPaths = watchPaths.filter(x => x !== p);
+  renderWatchPaths();
+  showToast('Updating watched paths…', 'info');
+  const res = await window.__sentinelBridge.setWatchPaths(watchPaths);
+  if (!res || !res.ok) {
+    watchPaths = prev;
+    renderWatchPaths();
+    showToast('Failed to update paths: ' + (res?.error || 'unknown error'), 'error');
+    return;
+  }
+  showToast('Path removed — index updated', 'success');
+  setTimeout(updateSystemStats, 400);
+  setTimeout(updateSystemStats, 1800);
+}
+
+async function addPath() {
+  const p = await window.__sentinelBridge.selectFolder();
+  if (!p) return;
+  const normNew = p.trim().toLowerCase();
+  if (!watchPaths.some(existing => existing.trim().toLowerCase() === normNew)) {
+    const prev = [...watchPaths];
+    watchPaths.push(p.trim());
+    renderWatchPaths();
+    showToast('Indexing new path…', 'info');
+    isIndexing = true;
+    document.getElementById('index-bar').style.display = 'block';
+    const res = await window.__sentinelBridge.setWatchPaths(watchPaths);
+    if (!res || !res.ok) {
+      isIndexing = false;
+      document.getElementById('index-bar').style.display = 'none';
+      watchPaths = prev;
+      renderWatchPaths();
+      showToast('Failed to save watch path: ' + (res?.error || 'unknown error'), 'error');
+      return;
+    }
+    showToast(`Now watching ${p}`, 'success');
+    setTimeout(updateSystemStats, 500);
+    setTimeout(updateSystemStats, 1800);
+    setTimeout(updateSystemStats, 4000);
+  } else {
+    showToast('That folder is already in Watched Paths', 'info');
+  }
 }
 
 // ── Actions ────────────────────────────────────────────────────────────
-function openFile() {
+async function openFile() {
   if (!currentFile) return;
-  showToast(`Opening ${currentFile.name}…`, 'info');
-  // In production: send SystemAction { action: "open_file", path } to daemon IPC
+  showToast(`Opening file…`, 'info');
+  const res = await window.__sentinelBridge.openPath(currentFile.path);
+  if (!res.ok) showToast('Failed to open file: ' + res.error, 'error');
 }
 
 function confirmTrash() {
@@ -1941,10 +1981,16 @@ function closeConfirm() {
   document.getElementById('confirm-overlay').classList.add('hidden');
 }
 
-function doTrash() {
+async function doTrash() {
   closeConfirm();
   if (!currentFile) return;
-  showToast(`Moved ${currentFile.name} to trash`, 'success');
+  showToast(`Moving file to trash…`, 'info');
+  const res = await window.__sentinelBridge.trashPath(currentFile.path);
+  if (!res.ok) {
+    showToast('Failed to trash file: ' + res.error, 'error');
+    return;
+  }
+  showToast(`Moved to trash`, 'success');
   // Remove from results
   const idx = currentResults.indexOf(currentFile);
   if (idx >= 0) {
@@ -1992,34 +2038,109 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// ── Live CPU / Indexing Simulation ─────────────────────────────────────
-let indexedCount = 847293;
-const INDEX_TARGET = 1000000;
+let isIndexing = false;
 
-function updateSystemStats() {
-  // Simulate gentle CPU fluctuation staying under 15%
-  const cpu = Math.round(5 + Math.sin(Date.now() / 4000) * 3 + Math.random() * 2);
-  document.getElementById('cpu-val').textContent = cpu;
-  document.getElementById('s-cpu-val').textContent = cpu + '%';
-  document.getElementById('s-cpu-fill').style.width = cpu + '%';
+let servicesOnline = { daemon: false, orchestrator: false };
 
-  // Indexing progress
-  if (indexedCount < INDEX_TARGET) {
-    indexedCount += Math.floor(Math.random() * 400 + 100);
-    indexedCount = Math.min(indexedCount, INDEX_TARGET);
-    const pct = (indexedCount / INDEX_TARGET * 100).toFixed(1);
-    document.getElementById('index-done').textContent = indexedCount.toLocaleString();
-    document.getElementById('index-progress').style.width = pct + '%';
-    document.getElementById('file-count-meta').textContent = indexedCount.toLocaleString();
+function setServiceBadge(id, online) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = online ? '● running' : '● offline';
+  el.style.color = online ? 'var(--green)' : 'var(--red)';
+}
 
-    if (indexedCount >= INDEX_TARGET) {
-      document.getElementById('index-bar').style.display = 'none';
-      showToast('Bulk indexing complete — 1,000,000 files indexed', 'success');
+async function updateSystemStats() {
+  try {
+    // Probe service ports first
+    servicesOnline = await sentinel.serviceCheck();
+    
+    // Update status dots
+    const dotDaemon = document.getElementById('dot-daemon');
+    const dotOrch   = document.getElementById('dot-orchestrator');
+    
+    dotDaemon.className = `status-dot ${servicesOnline.daemon ? 'active' : 'error'}`;
+    dotDaemon.title = servicesOnline.daemon ? 'Daemon online' : 'Daemon offline (port 19410)';
+    
+    dotOrch.className = `status-dot ${servicesOnline.orchestrator ? 'active' : 'error'}`;
+    dotOrch.title = servicesOnline.orchestrator ? 'Orchestrator online' : 'Orchestrator offline (port 19413)';
+
+    setServiceBadge('svc-daemon', !!servicesOnline.daemon);
+    setServiceBadge('svc-embedding', servicesOnline.embedding !== undefined ? !!servicesOnline.embedding : !!servicesOnline.orchestrator);
+    setServiceBadge('svc-vectorstore', servicesOnline.vectorstore !== undefined ? !!servicesOnline.vectorstore : !!servicesOnline.orchestrator);
+    setServiceBadge('svc-orchestrator', !!servicesOnline.orchestrator);
+
+    if (window.__sentinelBridge && window.__sentinelBridge.vectorstoreStats) {
+      const vs = await window.__sentinelBridge.vectorstoreStats();
+      if (vs && vs.ok) {
+        const totalVec = vs.total_vectors || 0;
+        const delVec = vs.deleted || 0;
+        const vsCountEl = document.getElementById('vs-indexed-count');
+        const vsDelEl = document.getElementById('vs-deleted-pct');
+        if (vsCountEl) vsCountEl.textContent = totalVec.toLocaleString();
+        if (vsDelEl) vsDelEl.textContent = (totalVec > 0 ? ((delVec / totalVec) * 100).toFixed(1) : '0.0') + '%';
+      }
     }
+
+    // Fetch daemon status (returns safe offline defaults if unreachable)
+    const status = await sentinel.getStatus();
+    
+    if (status.offline) {
+      document.getElementById('cpu-val').textContent = '--';
+      document.getElementById('mem-val').textContent = '--';
+      document.getElementById('file-count-meta').textContent = '--';
+    } else {
+      document.getElementById('cpu-val').textContent = status.cpuPercent || 0;
+      document.getElementById('s-cpu-val').textContent = (status.cpuPercent || 0) + '%';
+      document.getElementById('s-cpu-fill').style.width = (status.cpuPercent || 0) + '%';
+      document.getElementById('file-count-meta').textContent = (status.indexedFiles || 0).toLocaleString();
+      if (!status.bulkIndexing && !isIndexing) {
+        document.getElementById('index-bar').style.display = 'none';
+      }
+      
+      const memGb = ((status.memMb || 0) / 1024).toFixed(1);
+      document.getElementById('mem-val').textContent = memGb;
+      
+      const memTrack = document.querySelector('.resource-fill.mem');
+      if (memTrack) memTrack.style.width = Math.min(100, ((status.memMb || 0) / 4096) * 100) + '%';
+      
+      const memValSettings = document.querySelectorAll('.resource-val')[1];
+      if (memValSettings) memValSettings.textContent = memGb + ' GB';
+    }
+  } catch (err) {
+    // Silently ignore — offline defaults already shown
   }
 }
 
-setInterval(updateSystemStats, 1800);
+sentinel.subscribeProgress((event) => {
+  const st = String(event.state || '').toLowerCase();
+  if (st === 'complete' || event.done) {
+    document.getElementById('index-bar').style.display = 'none';
+    if (typeof event.indexed === 'number') {
+      document.getElementById('file-count-meta').textContent = event.indexed.toLocaleString();
+    }
+    if (isIndexing) {
+      showToast(`Bulk indexing complete (${(event.indexed || 0).toLocaleString()} files)`, 'success');
+      isIndexing = false;
+    }
+    updateSystemStats();
+  } else if (st === 'running' || st === 'paused') {
+    isIndexing = true;
+    document.getElementById('index-bar').style.display = 'block';
+    document.getElementById('index-done').textContent = (event.indexed || 0).toLocaleString();
+    
+    const totalEl = document.getElementById('index-total') || document.querySelector('.index-nums span:last-child');
+    if (totalEl) totalEl.textContent = (event.total || 0).toLocaleString();
+    
+    const pct = event.total > 0 ? ((event.indexed || 0) / event.total * 100).toFixed(1) : 0;
+    document.getElementById('index-progress').style.width = pct + '%';
+  }
+});
+
+// Poll less aggressively: every 4 seconds instead of 2
+setInterval(updateSystemStats, 4000);
+// Run once immediately
+updateSystemStats();
+loadSettings();
 </script>
 </body>
 </html>

@@ -1,0 +1,17 @@
+Metadata-Version: 2.4
+Name: sentinel-embedding
+Version: 0.1.0
+Summary: SentinelAI embedding engine and vector store
+Requires-Python: >=3.10
+Requires-Dist: onnxruntime>=1.17.0
+Requires-Dist: tokenizers>=0.19.0
+Requires-Dist: hnswlib>=0.8.0
+Requires-Dist: numpy>=1.26.0
+Provides-Extra: download
+Requires-Dist: torch>=2.2; extra == "download"
+Requires-Dist: transformers>=4.39; extra == "download"
+Requires-Dist: optimum[exporters]>=1.18; extra == "download"
+Requires-Dist: sentencepiece; extra == "download"
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.23; extra == "dev"

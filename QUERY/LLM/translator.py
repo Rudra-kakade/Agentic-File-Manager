@@ -179,9 +179,9 @@ class QueryTranslator:
 
     def __init__(self, config: ModelConfig) -> None:
         self._config = config
-        self._llm = None          # llama_cpp.Llama instance; None until load()
-        self._grammar = None      # llama_cpp.LlamaGrammar instance
-        self._lock = asyncio.Lock()  # serialise inference
+        self._is_loaded = False
+        import httpx
+        self._client = httpx.AsyncClient(timeout=10.0)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -189,43 +189,30 @@ class QueryTranslator:
 
     def load(self) -> None:
         """
-        Load the GGUF model.  Blocks the calling thread; call once at startup
-        *before* entering the asyncio event loop (or in a thread executor).
+        Check if Ollama is running.
         """
+        import urllib.request
+        logger.info("Connecting to Ollama at http://127.0.0.1:11434 …")
         try:
-            from llama_cpp import Llama, LlamaGrammar  # type: ignore[import]
-        except ImportError as exc:
-            raise RuntimeError(
-                "llama-cpp-python is not installed.  "
-                "Run: pip install llama-cpp-python --break-system-packages"
-            ) from exc
-
-        logger.info("Loading GGUF model from %s …", self._config.model_path)
-        t0 = time.monotonic()
-
-        self._llm = Llama(
-            model_path=self._config.model_path,
-            n_ctx=self._config.n_ctx,
-            n_gpu_layers=self._config.n_gpu_layers,
-            n_threads=self._config.n_threads,
-            use_mmap=self._config.use_mmap,
-            use_mlock=self._config.use_mlock,
-            verbose=False,
-        )
-        # self._grammar = LlamaGrammar.from_string(get_grammar())
-
-        elapsed = time.monotonic() - t0
-        logger.info("Model loaded in %.1f s (mmap=True, RAM impact minimal)", elapsed)
+            req = urllib.request.Request("http://127.0.0.1:11434/", method="GET")
+            with urllib.request.urlopen(req, timeout=2.0) as response:
+                if response.status == 200:
+                    self._is_loaded = True
+                    logger.info("Ollama is reachable.")
+                else:
+                    logger.warning("Ollama returned unexpected status: %s", response.status)
+        except Exception as exc:
+            logger.warning("Failed to connect to Ollama: %s. Continuing with fallback translation mode.", exc)
+            self._is_loaded = False
 
     def unload(self) -> None:
-        """Release the model.  Pages are returned to the OS lazily by mmap."""
-        self._llm = None
-        self._grammar = None
+        """Close the async client if needed (though it's handled by GC)."""
+        self._is_loaded = False
         logger.info("Model unloaded.")
 
     @property
     def is_loaded(self) -> bool:
-        return self._llm is not None
+        return self._is_loaded
 
     # ------------------------------------------------------------------
     # Translation
@@ -268,12 +255,7 @@ class QueryTranslator:
 
         t0 = time.monotonic()
         try:
-            async with self._lock:
-                raw = await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    self._infer,
-                    messages,
-                )
+            raw = await self._infer(messages)
         except Exception as exc:
             logger.error("LLM inference failed: %s", exc)
             return self._fallback(query, start_hint, end_hint)
@@ -290,18 +272,21 @@ class QueryTranslator:
 
         return parsed
 
-    def _infer(self, messages: list[dict]) -> str:
-        """Blocking inference; run in executor so it doesn't block the loop."""
-        assert self._llm is not None
-
-        response = self._llm.create_chat_completion(
-            messages=messages,
-            # grammar=self._grammar,
-            max_tokens=self._config.max_tokens,
-            temperature=self._config.temperature,
-            stop=["\n\n"],      # belt-and-suspenders; grammar already limits output
-        )
-        return response["choices"][0]["message"]["content"].strip()
+    async def _infer(self, messages: list[dict]) -> str:
+        """Async inference using Ollama."""
+        payload = {
+            "model": "llama3",
+            "messages": messages,
+            "stream": False,
+            "format": "json",
+            "options": {
+                "temperature": 0.0
+            }
+        }
+        resp = await self._client.post("http://127.0.0.1:11434/api/chat", json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+        return data["message"]["content"].strip()
 
     # ------------------------------------------------------------------
     # Parsing and validation

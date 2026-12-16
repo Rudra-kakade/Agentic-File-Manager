@@ -1,6 +1,7 @@
 // src/main.rs
 // SentinelAI — OS Event Daemon
 // Entry point: validates privileges, loads config, starts subsystems.
+// Cross-platform: works on Windows and Linux.
 
 mod daemon;
 mod graph;
@@ -25,7 +26,6 @@ async fn main() -> Result<()> {
     info!(version = env!("CARGO_PKG_VERSION"), "SentinelAI daemon starting");
 
     // ── Privilege check ──────────────────────────────────────────────────────
-    // fanotify with FAN_CLASS_CONTENT requires CAP_SYS_ADMIN.
     privilege::assert_capable().context("Privilege check failed")?;
 
     // ── Config ───────────────────────────────────────────────────────────────
@@ -45,12 +45,12 @@ async fn main() -> Result<()> {
     // ── Resource Governor ────────────────────────────────────────────────────
     let governor = governor::ResourceGovernor::new(cfg.cpu_threshold_pct);
 
-    // ── IPC server (Unix domain socket) ──────────────────────────────────────
-    let ipc_server = ipc::IpcServer::bind(&cfg.ipc_socket_path)
-        .context("Failed to bind IPC socket")?;
+    // ── IPC server (TCP localhost) ───────────────────────────────────────────
+    let ipc_server = ipc::IpcServer::bind(&cfg.ipc_address).await
+        .context("Failed to bind IPC server")?;
 
     // ── Indexing queue ───────────────────────────────────────────────────────
-    // Bounded channel between fanotify handler → embedding worker
+    // Bounded channel between watcher handler → embedding worker
     let (index_tx, index_rx) =
         tokio::sync::mpsc::channel::<daemon::IndexTask>(cfg.index_queue_depth);
 
@@ -58,8 +58,8 @@ async fn main() -> Result<()> {
     let graph_c  = graph.clone();
     let lexical_c = lexical.clone();
 
-    // ── Run bulk index (for WSL without fanotify) ─────────────────────────────
-    // Run this in a background task so it doesn't block IPC or fanotify
+    // ── Run bulk index ────────────────────────────────────────────────────────
+    // Run this in a background task so it doesn't block IPC or the watcher
     let bulk_watch = cfg.watch_paths.clone();
     let bulk_tx = index_tx.clone();
     tokio::spawn(async move {
@@ -67,8 +67,8 @@ async fn main() -> Result<()> {
     });
 
 
-    // 1. fanotify listener — writes to graph + queues for embedding
-    let fan_handle = tokio::spawn(daemon::fanotify::run(
+    // 1. Cross-platform filesystem watcher — writes to graph + queues for embedding
+    let watcher_handle = tokio::spawn(daemon::watcher::run(
         cfg.watch_paths.clone(),
         graph_c,
         index_tx,
@@ -79,18 +79,18 @@ async fn main() -> Result<()> {
         index_rx,
         governor,
         lexical_c,
-        cfg.embedding_socket_path.clone(),
+        cfg.embedding_address.clone().into(),
     ));
 
     // 3. IPC command handler — serves query engine requests
     let graph_c2 = graph.clone();
     let ipc_handle = tokio::spawn(ipc::serve(ipc_server, graph_c2));
 
-    // ── Signal handling ───────────────────────────────────────────────────────
+    // ── Signal handling (cross-platform) ─────────────────────────────────────
     tokio::select! {
-        res = fan_handle    => { error!("fanotify task exited: {:?}", res); }
-        res = embed_handle  => { error!("Embedder task exited: {:?}", res); }
-        res = ipc_handle    => { error!("IPC task exited: {:?}", res); }
+        res = watcher_handle  => { error!("Watcher task exited: {:?}", res); }
+        res = embed_handle    => { error!("Embedder task exited: {:?}", res); }
+        res = ipc_handle      => { error!("IPC task exited: {:?}", res); }
         _ = shutdown_signal() => {
             info!("Shutdown signal received — exiting cleanly");
         }
@@ -99,14 +99,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Cross-platform shutdown signal handler.
+/// On all platforms: Ctrl+C.
 async fn shutdown_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
-    let mut sigint  = signal(SignalKind::interrupt()).expect("SIGINT handler");
-    tokio::select! {
-        _ = sigterm.recv() => {}
-        _ = sigint.recv()  => {}
-    }
+    tokio::signal::ctrl_c()
+        .await
+        .expect("Failed to install Ctrl+C handler");
 }
 
 // ── Inline modules for config, privilege, tantivy wrapper ────────────────────
@@ -116,18 +114,40 @@ mod config {
     use serde::Deserialize;
     use std::path::PathBuf;
 
+    /// Returns the platform-appropriate data directory for SentinelAI.
+    fn default_data_dir() -> PathBuf {
+        if cfg!(windows) {
+            // C:\ProgramData\SentinelAI
+            PathBuf::from(std::env::var("PROGRAMDATA")
+                .unwrap_or_else(|_| r"C:\ProgramData".to_string()))
+                .join("SentinelAI")
+        } else {
+            PathBuf::from("/var/sentinel")
+        }
+    }
+
+    /// Returns the platform-appropriate default watch paths.
+    fn default_watch_paths() -> Vec<PathBuf> {
+        if cfg!(windows) {
+            // Watch the current user's home directory
+            vec![dirs::home_dir().unwrap_or_else(|| PathBuf::from(r"C:\Users"))]
+        } else {
+            vec![PathBuf::from("/home")]
+        }
+    }
+
     #[derive(Debug, Deserialize, Clone)]
     pub struct DaemonConfig {
-        /// Paths to monitor (e.g., ["/home", "/var/projects"])
+        /// Paths to monitor
         pub watch_paths: Vec<PathBuf>,
         /// Path to the Kùzu graph database directory
         pub graph_db_path: PathBuf,
         /// Path to the Tantivy index directory
         pub tantivy_index_path: PathBuf,
-        /// Unix socket path for IPC
-        pub ipc_socket_path: PathBuf,
-        /// Unix socket path for embedding service
-        pub embedding_socket_path: PathBuf,
+        /// TCP address for daemon IPC (e.g. "127.0.0.1:19410")
+        pub ipc_address: String,
+        /// TCP address for embedding service (e.g. "127.0.0.1:19411")
+        pub embedding_address: String,
         /// CPU usage ceiling (0–100) before governor pauses embedding
         pub cpu_threshold_pct: f32,
         /// Depth of the in-memory indexing queue
@@ -136,17 +156,29 @@ mod config {
 
     impl DaemonConfig {
         pub fn load() -> Result<Self> {
+            let data_dir = default_data_dir();
+
+            // Platform-appropriate config file location
+            let config_file = if cfg!(windows) {
+                data_dir.join("config").join("daemon")
+            } else {
+                PathBuf::from("/etc/sentinel/daemon")
+            };
+
             let cfg = ::config::Config::builder()
-                .add_source(::config::File::with_name("/etc/sentinel/daemon").required(false))
+                .add_source(::config::File::with_name(&config_file.to_string_lossy()).required(false))
                 .add_source(::config::File::with_name("sentinel-daemon").required(false))
                 .add_source(::config::Environment::with_prefix("SENTINEL"))
                 .set_default("cpu_threshold_pct", 15.0)?
                 .set_default("index_queue_depth", 1024)?
-                .set_default("ipc_socket_path", "/run/sentinel/daemon.sock")?
-                .set_default("embedding_socket_path", "/run/sentinel/embedding.sock")?
-                .set_default("graph_db_path", "/var/sentinel/graph")?
-                .set_default("tantivy_index_path", "/var/sentinel/tantivy")?
-                .set_default("watch_paths", vec!["/home"])?
+                .set_default("ipc_address", "127.0.0.1:19410")?
+                .set_default("embedding_address", "127.0.0.1:19411")?
+                .set_default("graph_db_path", data_dir.join("graph").to_string_lossy().as_ref())?
+                .set_default("tantivy_index_path", data_dir.join("tantivy").to_string_lossy().as_ref())?
+                .set_default("watch_paths", default_watch_paths()
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>())?
                 .build()?;
             Ok(cfg.try_deserialize()?)
         }
@@ -154,20 +186,48 @@ mod config {
 }
 
 mod privilege {
-    use anyhow::{bail, Result};
+    use anyhow::Result;
 
     pub fn assert_capable() -> Result<()> {
-        // Simplest portable check: effective UID 0 implies all capabilities.
-        // For production: use the `caps` crate to check CAP_SYS_ADMIN directly.
-        let euid = unsafe { libc::geteuid() };
-        if euid != 0 {
-            bail!(
-                "sentinel-daemon requires CAP_SYS_ADMIN (fanotify). \
-                 Run as root or grant the capability via: \
-                 setcap cap_sys_admin+ep /usr/bin/sentinel-daemon"
-            );
+        #[cfg(windows)]
+        {
+            // On Windows, check if we're running as Administrator.
+            // A simple heuristic: try to read a protected registry key or
+            // check via the process token. For now, we just warn.
+            use std::process::Command;
+            let output = Command::new("net")
+                .args(["session"])
+                .output();
+            match output {
+                Ok(o) if o.status.success() => Ok(()),
+                _ => {
+                    tracing::warn!(
+                        "sentinel-daemon may require Administrator privileges \
+                         for full filesystem monitoring. Consider running as Admin."
+                    );
+                    // Don't fail — the daemon can still work with limited scope
+                    Ok(())
+                }
+            }
         }
-        Ok(())
+
+        #[cfg(unix)]
+        {
+            // On Unix, we need root or CAP_SYS_ADMIN for full monitoring.
+            let euid = unsafe { libc::geteuid() };
+            if euid != 0 {
+                tracing::warn!(
+                    "sentinel-daemon is not running as root. \
+                     Some monitoring capabilities may be limited."
+                );
+            }
+            Ok(())
+        }
+
+        #[cfg(not(any(windows, unix)))]
+        {
+            Ok(())
+        }
     }
 }
 
@@ -266,7 +326,9 @@ async fn run_bulk_index(watch_paths: Vec<std::path::PathBuf>, tx: tokio::sync::m
                     let path = entry.into_path();
                     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                         let ext = ext.to_lowercase();
-                        if ["mp4", "mkv", "mp3", "jpg", "png", "zip", "tar", "gz", "exe", "dll", "so", "o", "a", "pyc", "class"].contains(&ext.as_str()) {
+                        if ["mp4", "mkv", "mp3", "jpg", "png", "zip", "tar", "gz",
+                            "exe", "dll", "so", "o", "a", "pyc", "class", "pdb",
+                            "lib", "obj", "msi"].contains(&ext.as_str()) {
                             continue;
                         }
                     }

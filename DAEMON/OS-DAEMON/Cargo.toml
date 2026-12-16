@@ -13,9 +13,11 @@ path = "src/main.rs"
 # Async runtime
 tokio          = { version = "1",  features = ["full"] }
 
-# fanotify / Linux kernel bindings
-nix            = { version = "0.29", features = ["fanotify", "process", "signal", "fs", "poll"] }
-libc           = "0.2"
+# Cross-platform filesystem watching (ReadDirectoryChangesW on Windows, inotify on Linux)
+notify         = { version = "6", default-features = false, features = ["macos_kqueue"] }
+
+# Cross-platform home/data directory resolution
+dirs           = "5"
 
 # Graph database (embedded Kùzu via FFI — user must install libkuzu)
 # We abstract behind our own trait so the backend is swappable

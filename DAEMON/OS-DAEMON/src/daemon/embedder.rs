@@ -12,7 +12,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::Result;
 use tokio::{
     io::AsyncWriteExt,
-    net::UnixStream,
+    net::TcpStream,
     sync::{mpsc, Mutex},
     time::sleep,
 };
@@ -106,7 +106,9 @@ struct EmbedRequest {
 
 async fn send_embed_request(sock_path: &PathBuf, req: &EmbedRequest) -> Result<()> {
     let json    = serde_json::to_vec(req)?;
-    let mut stream = UnixStream::connect(sock_path).await?;
+    // sock_path now contains a TCP address like "127.0.0.1:19411"
+    let addr = sock_path.to_string_lossy().to_string();
+    let mut stream = TcpStream::connect(&addr).await?;
     // Length-prefixed framing: 4-byte little-endian u32 length + payload
     let len = (json.len() as u32).to_le_bytes();
     stream.write_all(&len).await?;

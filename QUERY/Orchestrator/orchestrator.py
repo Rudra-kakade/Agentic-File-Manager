@@ -155,6 +155,7 @@ class Orchestrator:
         nl_query: str,
         now_ts: Optional[int] = None,
         k: int = _K_VECTOR,
+        explicit_file_type: Optional[str] = None,
     ) -> ResultSet:
         """
         Execute a full three-tier retrieval for *nl_query*.
@@ -186,6 +187,9 @@ class Orchestrator:
                 semantic_query=nl_query,
                 error=f"Query translation failed: {exc}",
             )
+
+        if explicit_file_type and explicit_file_type.lower() != "all":
+            structured.file_type_filter = explicit_file_type.lower()
 
         logger.info(
             "Translated %r → semantic=%r  graph=%r  ft=%r  (%.0f ms, llm=%s)",
@@ -411,18 +415,27 @@ class Orchestrator:
 # Helpers
 # ---------------------------------------------------------------------------
 
+_CODE_EXTENSIONS = {
+    "py", "rs", "js", "jsx", "ts", "tsx", "c", "cpp", "h", "hpp",
+    "java", "go", "rb", "php", "ps1", "sh", "html", "css", "sql",
+    "json", "toml", "yaml", "yml",
+}
+
+
 def _apply_type_filter(
     results: list[SearchResult],
     file_type_filter: Optional[str],
 ) -> list[SearchResult]:
     """
-    Post-filter results by file extension.
-
-    This is belt-and-suspenders — the graph query and the vector store's
-    filter_paths already constrain to the right type in most cases.
-    We apply it again here to catch anything that slipped through.
+    Post-filter results by file extension or UI category ('code', 'docx', 'xlsx').
     """
     if not file_type_filter:
         return results
     target = file_type_filter.lower().lstrip(".")
+    if target == "code":
+        return [r for r in results if r.extension in _CODE_EXTENSIONS]
+    if target in ("doc", "docx"):
+        return [r for r in results if r.extension in ("doc", "docx", "txt", "md", "rtf")]
+    if target in ("xls", "xlsx"):
+        return [r for r in results if r.extension in ("xls", "xlsx", "csv", "tsv", "ods")]
     return [r for r in results if r.extension == target]

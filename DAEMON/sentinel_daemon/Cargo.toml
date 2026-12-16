@@ -23,8 +23,8 @@ tokio = { version = "1", features = [
 ] }
 tokio-util = { version = "0.7", features = ["full"] }
 
-# ── Filesystem monitoring ─────────────────────────────────────────────────────
-nix = { version = "0.27", features = ["fs", "event", "poll"] }
+# ── Cross-platform path resolution ────────────────────────────────────────────
+dirs = "5"
 
 # ── Filesystem walking (bulk indexer) ────────────────────────────────────────
 walkdir = "2"

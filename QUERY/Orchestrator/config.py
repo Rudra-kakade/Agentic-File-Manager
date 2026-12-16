@@ -2,12 +2,27 @@
 sentinel-query: configuration dataclasses.
 
 All values can be overridden via SENTINEL_* environment variables.
+Cross-platform: uses appropriate paths on Windows and Linux.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def _default_data_dir() -> str:
+    """Return the platform-appropriate data directory."""
+    if _is_windows():
+        base = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+        return os.path.join(base, "SentinelAI")
+    return "/var/sentinel"
 
 
 @dataclass
@@ -17,7 +32,7 @@ class ModelConfig:
     model_path: str = field(
         default_factory=lambda: os.environ.get(
             "SENTINEL_LLM_MODEL_PATH",
-            "/var/sentinel/models/llama-3-8b-instruct.Q4_K_M.gguf",
+            os.path.join(_default_data_dir(), "models", "llama-3-8b-instruct.Q4_K_M.gguf"),
         )
     )
 
@@ -56,21 +71,21 @@ class ModelConfig:
 
 @dataclass
 class ServerConfig:
-    # Unix socket path where this server listens for NL query requests.
+    # TCP address where this server listens for NL query requests.
     socket_path: str = os.environ.get(
-        "SENTINEL_ORCHESTRATOR_SOCKET",
-        os.environ.get("SENTINEL_QUERY_SOCKET", "/run/sentinel/query.sock")
+        "SENTINEL_ORCHESTRATOR_ADDRESS",
+        os.environ.get("SENTINEL_QUERY_ADDRESS", "127.0.0.1:19414")
     )
 
-    # Downstream sockets (defined in the shared IPC socket map).
+    # Downstream TCP addresses (used by IPC clients).
     daemon_socket: str = os.environ.get(
-        "SENTINEL_DAEMON_SOCKET", "/run/sentinel/daemon.sock"
+        "SENTINEL_DAEMON_ADDRESS", "127.0.0.1:19410"
     )
     vectorstore_socket: str = os.environ.get(
-        "SENTINEL_VECTORSTORE_SOCKET", "/run/sentinel/vectorstore.sock"
+        "SENTINEL_VECTORSTORE_ADDRESS", "127.0.0.1:19412"
     )
     embedding_socket: str = os.environ.get(
-        "SENTINEL_EMBEDDING_SOCKET", "/run/sentinel/embedding.sock"
+        "SENTINEL_EMBEDDING_ADDRESS", "127.0.0.1:19411"
     )
 
     # How many concurrent client connections to accept.  Inference is

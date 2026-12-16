@@ -51,7 +51,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import hnswlib
 
-from .config import VectorStoreConfig
+from config import VectorStoreConfig
 
 log = logging.getLogger("sentinel.vectorstore")
 
@@ -156,16 +156,34 @@ class HnswIndex:
         (used for Hybrid Retrieval — graph pre-filters, then vector re-ranks).
         """
         # Request more candidates than k to account for deleted ids and filtering
-        over_fetch  = k * 5 + len(self._deleted)
-        fetch_count = min(over_fetch, self._index.element_count)
+        with self._lock:
+            total_el = self._index.element_count
+            if total_el == 0:
+                return []
 
-        if fetch_count == 0:
-            return []
+            if filter_paths:
+                over_fetch = min(total_el, max(k * 20, len(filter_paths) * 2, 500))
+            else:
+                over_fetch = k * 5 + len(self._deleted)
+            fetch_count = min(over_fetch, total_el)
 
-        labels, distances = self._index.knn_query(
-            vector.reshape(1, -1),
-            k = fetch_count,
-        )
+            if fetch_count <= 0:
+                return []
+
+            # Ensure ef >= fetch_count so hnswlib never fails with contiguous 2D array error
+            self._index.set_ef(max(100, fetch_count + 16))
+            try:
+                labels, distances = self._index.knn_query(
+                    vector.reshape(1, -1),
+                    k = fetch_count,
+                )
+            except RuntimeError:
+                # Fallback if graph connectivity is sparse on tiny indices
+                safe_k = min(fetch_count, max(1, total_el - len(self._deleted)))
+                labels, distances = self._index.knn_query(
+                    vector.reshape(1, -1),
+                    k = safe_k,
+                )
         # cosine distance → cosine similarity
         ids    = labels[0]
         scores = 1.0 - distances[0]   # hnswlib cosine distance is 1 - similarity
@@ -283,14 +301,12 @@ class VectorStoreServer:
         self._persist_interval = cfg.persist_interval_s
 
     async def run(self) -> None:
-        sock_path = self._cfg.listen_socket
-        _remove_stale(sock_path)
-        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        host, port = _parse_address(self._cfg.listen_address)
 
-        server = await asyncio.start_unix_server(
-            self._handle, path=str(sock_path)
+        server = await asyncio.start_server(
+            self._handle, host=host, port=port
         )
-        log.info("Vector store listening on %s", sock_path)
+        log.info("Vector store listening on %s:%d", host, port)
 
         async with server:
             await asyncio.gather(
@@ -325,7 +341,7 @@ class VectorStoreServer:
             writer.close()
 
     async def _dispatch(self, req: dict) -> dict:
-        op   = req.get("op")
+        op   = req.get("op") or req.get("type")
         loop = asyncio.get_event_loop()
 
         if op == "upsert":
@@ -398,11 +414,10 @@ async def _write_frame(writer: asyncio.StreamWriter, obj: dict) -> None:
     await writer.drain()
 
 
-def _remove_stale(path: Path) -> None:
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
+def _parse_address(addr: str) -> tuple:
+    """Parse a 'host:port' string into (host, int(port))."""
+    host, port_str = addr.rsplit(":", 1)
+    return host, int(port_str)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -417,15 +432,21 @@ async def _main() -> None:
     server = VectorStoreServer(cfg)
 
     loop = asyncio.get_running_loop()
-    loop.add_signal_handler(
-        signal.SIGTERM, lambda: asyncio.create_task(server._shutdown.set())
-    )
-    loop.add_signal_handler(
-        signal.SIGINT,  lambda: asyncio.create_task(server._shutdown.set())
-    )
+    if sys.platform != "win32":
+        loop.add_signal_handler(
+            signal.SIGTERM, lambda: asyncio.create_task(server._shutdown.set())
+        )
+        loop.add_signal_handler(
+            signal.SIGINT,  lambda: asyncio.create_task(server._shutdown.set())
+        )
+    # On Windows, Ctrl+C is handled automatically by asyncio.run()
 
     await server.run()
 
 
 def main() -> None:
     asyncio.run(_main())
+
+
+if __name__ == "__main__":
+    main()

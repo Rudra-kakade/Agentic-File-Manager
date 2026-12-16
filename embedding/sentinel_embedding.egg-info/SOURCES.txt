@@ -1,0 +1,15 @@
+README.md
+config.py
+download_model.py
+engine.py
+model.py
+pyproject.toml
+test_pipeline.py
+vector_store.py
+vector_store_client.py
+sentinel_embedding.egg-info/PKG-INFO
+sentinel_embedding.egg-info/SOURCES.txt
+sentinel_embedding.egg-info/dependency_links.txt
+sentinel_embedding.egg-info/entry_points.txt
+sentinel_embedding.egg-info/requires.txt
+sentinel_embedding.egg-info/top_level.txt

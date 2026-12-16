@@ -1,14 +1,15 @@
 // src/ipc.rs
 //
-// Unix domain socket IPC server for the daemon.
+// TCP IPC server for the daemon.
 // Accepts commands from the orchestrator / query engine.
+// Uses TCP localhost for cross-platform compatibility.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -46,7 +47,7 @@ impl Server {
             std::fs::create_dir_all(parent).ok();
         }
 
-        let listener = UnixListener::bind(&self.socket_path)?;
+        let listener = TcpListener::bind(&self.socket_path.to_string_lossy().to_string()).await?;
         info!(path = ?self.socket_path, "IPC server listening");
 
         loop {
@@ -76,7 +77,7 @@ impl Server {
     }
 }
 
-async fn handle_client(mut stream: UnixStream, graph: Arc<dyn GraphBackend>) -> Result<()> {
+async fn handle_client(mut stream: TcpStream, graph: Arc<dyn GraphBackend>) -> Result<()> {
     loop {
         // Length-prefixed framing: read 4-byte LE u32, then payload
         let mut len_buf = [0u8; 4];

@@ -1,8 +1,8 @@
 """
-sentinel-query: asyncio Unix socket server.
+sentinel-query: asyncio TCP server.
 
 This server is the entry point for the query pipeline.  It:
-  1. Receives a natural language query over a Unix socket.
+  1. Receives a natural language query over a TCP connection.
   2. Calls the QueryTranslator (Llama-3 GGUF + GBNF grammar).
   3. Embeds the resulting semantic_query via the embedding engine.
   4. Returns the full StructuredQuery + embedded vector to the caller.
@@ -34,6 +34,7 @@ import logging
 import os
 import signal
 import struct
+import sys
 import time
 from typing import Optional
 
@@ -115,27 +116,31 @@ class QueryServer:
 
     async def _run(self) -> None:
         socket_path = self._config.server.socket_path
+        host, port_str = socket_path.rsplit(":", 1)
+        port = int(port_str)
 
-        # Remove stale socket file from a previous run.
-        if os.path.exists(socket_path):
-            os.unlink(socket_path)
-
-        # Ensure the parent directory exists.
-        os.makedirs(os.path.dirname(socket_path), exist_ok=True)
-
-        self._server = await asyncio.start_unix_server(
+        self._server = await asyncio.start_server(
             self._handle_connection,
-            path=socket_path,
+            host=host,
+            port=port,
         )
-
-        # Restrict socket permissions: only the sentinel group may connect.
-        os.chmod(socket_path, 0o660)
 
         loop = asyncio.get_running_loop()
         stop_event = asyncio.Event()
 
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop_event.set)
+        if sys.platform != "win32":
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, stop_event.set)
+        else:
+            # On Windows, Ctrl+C is handled by asyncio.run() automatically.
+            # We use a background task to detect KeyboardInterrupt.
+            async def _win_signal_wait():
+                try:
+                    while True:
+                        await asyncio.sleep(1)
+                except asyncio.CancelledError:
+                    stop_event.set()
+            win_task = asyncio.create_task(_win_signal_wait())
 
         logger.info("sentinel-query listening on %s", socket_path)
 
@@ -243,9 +248,9 @@ def main() -> None:
              "(overrides SENTINEL_LLM_MODEL_PATH env var)",
     )
     parser.add_argument(
-        "--socket-path",
-        help="Unix socket to listen on "
-             "(overrides SENTINEL_QUERY_SOCKET env var)",
+        "--socket-address",
+        help="TCP address to listen on (host:port) "
+             "(overrides SENTINEL_QUERY_ADDRESS env var)",
     )
     parser.add_argument(
         "--log-level",
@@ -259,8 +264,8 @@ def main() -> None:
     config = QueryConfig()
     if args.model_path:
         config.model.model_path = args.model_path
-    if args.socket_path:
-        config.server.socket_path = args.socket_path
+    if args.socket_address:
+        config.server.socket_path = args.socket_address
 
     QueryServer(config).start()
 

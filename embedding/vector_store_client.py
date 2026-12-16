@@ -1,7 +1,7 @@
 """
 sentinel-embedding/src/vector_store_client.py
 
-Async client for talking to the Vector Store server over a Unix socket.
+Async client for talking to the Vector Store server over TCP.
 Used by the embedding engine to forward (path, vector) pairs after inference.
 Used by the query engine to run similarity searches.
 """
@@ -28,8 +28,12 @@ class VectorStoreClient:
     Safe to use from a single asyncio task.
     """
 
-    def __init__(self, socket_path: Path) -> None:
-        self._sock  = socket_path
+    def __init__(self, address: str) -> None:
+        """address should be 'host:port', e.g. '127.0.0.1:19412'."""
+        self._addr  = address
+        host, port_str = address.rsplit(":", 1)
+        self._host = host
+        self._port = int(port_str)
         self._reader: Optional[asyncio.StreamReader]  = None
         self._writer: Optional[asyncio.StreamWriter]  = None
         self._lock   = asyncio.Lock()
@@ -104,8 +108,8 @@ class VectorStoreClient:
     async def _ensure_connected(self) -> None:
         if self._writer is not None and not self._writer.is_closing():
             return
-        self._reader, self._writer = await asyncio.open_unix_connection(str(self._sock))
-        log.debug("Connected to vector store at %s", self._sock)
+        self._reader, self._writer = await asyncio.open_connection(self._host, self._port)
+        log.debug("Connected to vector store at %s", self._addr)
 
     async def _close(self) -> None:
         if self._writer:

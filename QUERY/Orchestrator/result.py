@@ -56,6 +56,8 @@ class SearchResult:
     extension: str = field(init=False)
     size_bytes: Optional[int] = None
     modified_ts: Optional[int] = None   # Unix timestamp
+    created_ts: Optional[int] = None    # Unix timestamp
+    snippet: str = ""
 
     def __post_init__(self) -> None:
         self.filename = os.path.basename(self.path)
@@ -63,15 +65,36 @@ class SearchResult:
         self.extension = ext.lower() if ext else ""
 
     def to_dict(self) -> dict:
-        """Wire format for the UI layer."""
+        """Wire format for the UI layer (includes aliases expected by renderer)."""
+        import time as _time
+        age_str = ""
+        if self.modified_ts:
+            delta = max(0, int(_time.time()) - self.modified_ts)
+            if delta < 60:
+                age_str = "just now"
+            elif delta < 3600:
+                age_str = f"{delta // 60}m ago"
+            elif delta < 86400:
+                age_str = f"{delta // 3600}h ago"
+            elif delta < 86400 * 30:
+                age_str = f"{delta // 86400}d ago"
+            else:
+                age_str = f"{delta // (86400 * 30)}mo ago"
+
         return {
             "path":        self.path,
+            "name":        self.filename,
             "filename":    self.filename,
             "extension":   self.extension,
             "score":       round(self.score, 4),
             "tier":        self.tier.value,
             "size_bytes":  self.size_bytes,
+            "sizeBytes":   self.size_bytes,
             "modified_ts": self.modified_ts,
+            "modifiedAt":  self.modified_ts,
+            "createdAt":   self.created_ts,
+            "age":         age_str,
+            "snippet":     self.snippet,
         }
 
 
@@ -107,10 +130,13 @@ class ResultSet:
 
     def to_dict(self) -> dict:
         """Wire format for the UI layer."""
+        ms = round(self.total_latency_ms, 1)
         return {
             "results":                [r.to_dict() for r in self.results],
             "tier_used":              self.tier_used.value,
-            "total_latency_ms":       round(self.total_latency_ms, 1),
+            "tier":                   self.tier_used.value,
+            "total_latency_ms":       ms,
+            "queryMs":                ms,
             "translation_latency_ms": round(self.translation_latency_ms, 1),
             "query_text":             self.query_text,
             "semantic_query":         self.semantic_query,
@@ -180,18 +206,32 @@ def deduplicate(results: list[SearchResult]) -> list[SearchResult]:
 # Metadata enrichment
 # ---------------------------------------------------------------------------
 
+_TEXT_EXTS = {
+    "txt", "md", "markdown", "rst", "py", "rs", "js", "jsx", "ts", "tsx",
+    "json", "toml", "yaml", "yml", "ini", "cfg", "conf", "env", "ps1", "sh",
+    "bat", "cmd", "html", "htm", "css", "scss", "sql", "csv", "tsv", "xml",
+    "c", "cpp", "h", "hpp", "java", "go", "rb", "php", "log", "tex",
+}
+
+
 def enrich_metadata(results: list[SearchResult]) -> list[SearchResult]:
     """
-    Populate size_bytes and modified_ts from the filesystem for each result.
-
-    We do a best-effort stat() call.  Missing files (deleted since indexing)
-    are left with None metadata — the UI handles them gracefully.
+    Populate size_bytes, modified_ts, created_ts, and a content snippet from
+    the filesystem for each result.
     """
     for r in results:
         try:
             st = os.stat(r.path)
             r.size_bytes = st.st_size
             r.modified_ts = int(st.st_mtime)
+            r.created_ts = int(getattr(st, "st_ctime", st.st_mtime))
+            if r.extension in _TEXT_EXTS and st.st_size > 0:
+                with open(r.path, "rb") as fh:
+                    raw = fh.read(1200)
+                txt = raw.decode("utf-8", errors="replace").strip()
+                r.snippet = txt[:450] + ("…" if len(txt) > 450 else "")
+            else:
+                r.snippet = f"{r.filename} ({r.extension.upper() or 'FILE'}, {(st.st_size / 1024):.1f} KB)"
         except OSError:
-            pass   # file may have been moved or deleted
+            r.snippet = r.path
     return results

@@ -1,29 +1,28 @@
 // src/ipc.rs
 //
-// Unix domain socket IPC server for the daemon.
+// TCP IPC server for the daemon.
 // Accepts commands from the orchestrator / query engine.
+// Uses TCP localhost for cross-platform compatibility (Windows + Linux).
 
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tracing::{error, info};
 
 use crate::graph::GraphStore;
 
 pub struct IpcServer {
-    listener: UnixListener,
+    listener: TcpListener,
 }
 
 impl IpcServer {
-    pub fn bind(path: &Path) -> Result<Self> {
-        // Remove stale socket if it exists
-        let _ = std::fs::remove_file(path);
-        let listener = UnixListener::bind(path)?;
-        info!(path = ?path, "IPC socket bound");
+    pub async fn bind(addr: &str) -> Result<Self> {
+        let listener = TcpListener::bind(addr).await?;
+        info!(addr = ?addr, "IPC server bound (TCP)");
         Ok(Self { listener })
     }
 }
@@ -32,7 +31,7 @@ impl IpcServer {
 pub async fn serve(server: IpcServer, graph: Arc<Mutex<GraphStore>>) -> Result<()> {
     loop {
         match server.listener.accept().await {
-            Ok((mut stream, _addr)) => {
+            Ok((mut stream, addr)) => {
                 let graph = graph.clone();
                 tokio::spawn(async move {
                     // Length-prefixed framing: read 4-byte LE u32, then payload

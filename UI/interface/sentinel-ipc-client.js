@@ -16,7 +16,7 @@
  */
 
 // ── Constants ────────────────────────────────────────────────────────────
-const SOCKET_PATH    = '/run/sentinel/orchestrator.sock';
+const ORCHESTRATOR_ADDRESS = '127.0.0.1:19413';
 const CONNECT_TIMEOUT_MS = 5_000;
 const MAX_RESULTS    = 20;
 const FRAME_HEADER   = 4; // bytes
@@ -112,8 +112,8 @@ function decodeFrame(view) {
  * Expected shape of window.__sentinelBridge (set in preload.js):
  *
  *   window.__sentinelBridge = {
- *     send: async (socketPath, frameBytes) => responseBytes,
- *     subscribe: (socketPath, onFrame) => unsubscribeFn,
+ *     send: async (address, frameBytes) => responseBytes,
+ *     subscribe: (address, onFrame) => unsubscribeFn,
  *   };
  */
 
@@ -145,7 +145,14 @@ class SentinelClient {
     req.k = Math.min(req.k, 100); // server clamps at 100 anyway
 
     switch (this._mode) {
-      case 'electron': return this._electronRPC({ type: 'search', ...req });
+      case 'electron': {
+        try {
+          return await this._electronRPC({ type: 'search', ...req });
+        } catch (err) {
+          console.warn('[SentinelClient] search failed:', err.message);
+          throw new Error('Services offline — orchestrator not reachable on port 19413');
+        }
+      }
       case 'tauri':    return this._tauriSearch(req);
       default:         return this._mockSearch(req);
     }
@@ -176,10 +183,26 @@ class SentinelClient {
    */
   async getStatus() {
     switch (this._mode) {
-      case 'electron': return this._electronRPC({ type: 'status' });
+      case 'electron': {
+        if (window.__sentinelBridge && window.__sentinelBridge.status) {
+          return window.__sentinelBridge.status();
+        }
+        return { running: false, cpuPercent: 0, memMb: 0, indexedFiles: 0, bulkIndexing: false, offline: true };
+      }
       case 'tauri':    return window.__TAURI__.invoke('sentinel_status');
       default:         return this._mockStatus();
     }
+  }
+
+  // ── Service Health Check ───────────────────────────────────────────────
+  /**
+   * Probe daemon + orchestrator TCP ports. Returns { daemon: bool, orchestrator: bool }.
+   */
+  async serviceCheck() {
+    if (this._mode === 'electron' && window.__sentinelBridge && window.__sentinelBridge.serviceCheck) {
+      return window.__sentinelBridge.serviceCheck();
+    }
+    return { daemon: true, orchestrator: true }; // mock: always online
   }
 
   // ── Progress Stream ───────────────────────────────────────────────────
@@ -200,7 +223,7 @@ class SentinelClient {
   // ── Electron Transport ────────────────────────────────────────────────
   async _electronRPC(payload) {
     const frame = encodeFrame(payload);
-    const respBytes = await window.__sentinelBridge.send(SOCKET_PATH, frame);
+    const respBytes = await window.__sentinelBridge.send(ORCHESTRATOR_ADDRESS, frame);
     const view  = new DataView(respBytes.buffer);
     const frame2 = decodeFrame(view);
     if (!frame2) throw new Error('Malformed response frame');
@@ -209,11 +232,17 @@ class SentinelClient {
   }
 
   _electronSubscribe(initPayload, onEvent) {
-    return window.__sentinelBridge.subscribe(SOCKET_PATH, (bytes) => {
-      const view = new DataView(bytes.buffer);
+    return window.__sentinelBridge.subscribe(ORCHESTRATOR_ADDRESS, (frameOrBytes) => {
+      if (!frameOrBytes) return;
+      // electron-main.js tcpSubscribe already decodes length-prefixed JSON frames into objects
+      if (typeof frameOrBytes === 'object' && !(frameOrBytes instanceof Uint8Array) && !ArrayBuffer.isView(frameOrBytes)) {
+        onEvent(frameOrBytes);
+        return;
+      }
+      const view = new DataView(frameOrBytes.buffer, frameOrBytes.byteOffset || 0, frameOrBytes.byteLength);
       let offset = 0;
-      while (offset < bytes.byteLength) {
-        const sub = new DataView(bytes.buffer, offset);
+      while (offset < frameOrBytes.byteLength) {
+        const sub = new DataView(frameOrBytes.buffer, (frameOrBytes.byteOffset || 0) + offset, frameOrBytes.byteLength - offset);
         const decoded = decodeFrame(sub);
         if (!decoded) break;
         onEvent(decoded.obj);

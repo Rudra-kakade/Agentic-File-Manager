@@ -4,14 +4,14 @@ sentinel-embedding/src/engine.py
 SentinelAI Embedding Engine — MiniLM sidecar.
 
 Responsibilities:
-  1. Listen on a Unix domain socket for IndexTask messages from the Rust daemon.
+  1. Listen on a TCP port for IndexTask messages from the Rust daemon.
   2. Batch incoming tasks and run them through all-MiniLM-L6-v2 (ONNX).
   3. Forward (path, embedding_vector) pairs to the vector store (hnswlib) via
-     a second Unix socket.
+     a TCP connection.
   4. Respect the governor signal: if the daemon signals high CPU, drain the
      current batch then pause until load drops.
 
-Wire protocol (both sockets): length-prefixed JSON frames.
+Wire protocol (both connections): length-prefixed JSON frames.
   [ 4 bytes LE uint32: payload_len ][ payload_len bytes: UTF-8 JSON ]
 
 Design decisions:
@@ -39,9 +39,9 @@ from typing import List, Optional
 
 import numpy as np
 
-from .model import EmbeddingModel
-from .vector_store_client import VectorStoreClient
-from .config import EngineConfig
+from model import EmbeddingModel
+from vector_store_client import VectorStoreClient
+from config import EngineConfig
 
 log = logging.getLogger("sentinel.engine")
 
@@ -63,7 +63,7 @@ class EmbeddingEngine:
     def __init__(self, cfg: EngineConfig) -> None:
         self.cfg   = cfg
         self.model = EmbeddingModel(cfg.model_path)
-        self.vs    = VectorStoreClient(cfg.vector_store_socket)
+        self.vs    = VectorStoreClient(cfg.vector_store_address)
         self._executor = ThreadPoolExecutor(
             max_workers=cfg.inference_threads,
             thread_name_prefix="onnx-infer",
@@ -99,13 +99,12 @@ class EmbeddingEngine:
 
     async def _accept_tasks(self) -> None:
         """Accept connections from the Rust daemon and deserialise IndexTasks."""
-        sock_path = self.cfg.listen_socket
-        _remove_stale(sock_path)
+        host, port = _parse_address(self.cfg.listen_address)
 
-        server = await asyncio.start_unix_server(
-            self._handle_connection, path=str(sock_path)
+        server = await asyncio.start_server(
+            self._handle_connection, host=host, port=port
         )
-        log.info("Listening on %s", sock_path)
+        log.info("Listening on %s:%d", host, port)
 
         async with server:
             await self._shutdown.wait()
@@ -117,6 +116,7 @@ class EmbeddingEngine:
     ) -> None:
         peer = writer.get_extra_info("peername", "<daemon>")
         log.debug("Connection from %s", peer)
+        loop = asyncio.get_running_loop()
         try:
             while True:
                 frame = await _read_frame(reader)
@@ -124,21 +124,55 @@ class EmbeddingEngine:
                     break
                 try:
                     data = json.loads(frame)
+                except ValueError as e:
+                    log.warning("Malformed JSON frame: %s", e)
+                    continue
+
+                msg_type = data.get("type") or data.get("op")
+
+                # ── Query-time single-string embedding RPC ────────────────
+                if msg_type == "embed":
+                    text = str(data.get("text", ""))
+                    try:
+                        vecs = await loop.run_in_executor(
+                            self._executor,
+                            self.model.encode,
+                            [text if text else " "],
+                        )
+                        await _write_frame(writer, {
+                            "ok": True,
+                            "vector": vecs[0].tolist(),
+                        })
+                    except Exception as e:
+                        log.error("Embed RPC failed: %s", e)
+                        await _write_frame(writer, {"ok": False, "error": str(e), "vector": []})
+                    continue
+
+                if msg_type == "status":
+                    await _write_frame(writer, {
+                        "ok": True,
+                        "queued": self._queue.qsize(),
+                        "yielding": self._yielding,
+                    })
+                    continue
+
+                # ── Daemon indexing task stream ───────────────────────────
+                try:
                     task = IndexTask(
                         path      = data["path"],
-                        timestamp = int(data["timestamp"]),
+                        timestamp = int(data.get("timestamp", 0)),
                         content   = data.get("content", ""),
                     )
                 except (KeyError, ValueError) as e:
                     log.warning("Malformed task frame: %s", e)
                     continue
 
-                try:
-                    self._queue.put_nowait(task)
-                    log.debug("Queued task path=%s", task.path)
-                except asyncio.QueueFull:
-                    log.warning("Queue full — dropping task for %s", task.path)
-        except asyncio.IncompleteReadError:
+                # Use async put so TCP backpressure throttles the sender instead of dropping files
+                await self._queue.put(task)
+                log.debug("Queued task path=%s", task.path)
+                if data.get("ack"):
+                    await _write_frame(writer, {"ok": True})
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
             pass
         finally:
             writer.close()
@@ -150,9 +184,8 @@ class EmbeddingEngine:
         Accumulate tasks into batches, run ONNX inference, forward embeddings
         to the vector store.
         """
-        loop  = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         batch: List[IndexTask] = []
-        deadline = time.monotonic() + self.cfg.batch_timeout_s
 
         while not self._shutdown.is_set():
             # ── Governor yield ────────────────────────────────────────────
@@ -161,24 +194,41 @@ class EmbeddingEngine:
                 await asyncio.sleep(2.0)
                 continue
 
-            # ── Collect tasks until batch full or timeout ──────────────────
-            now = time.monotonic()
-            timeout = max(0.0, deadline - now)
-            try:
-                task = await asyncio.wait_for(self._queue.get(), timeout=timeout)
-                batch.append(task)
-            except asyncio.TimeoutError:
-                pass
+            # ── Wait efficiently for first item when idle (zero CPU spin) ─
+            if not batch:
+                try:
+                    first_task = await asyncio.wait_for(self._queue.get(), timeout=1.0)
+                    batch.append(first_task)
+                except asyncio.TimeoutError:
+                    continue
 
-            flush = (
-                len(batch) >= self.cfg.batch_size
-                or time.monotonic() >= deadline
-            )
+            deadline = time.monotonic() + self.cfg.batch_timeout_s
 
-            if flush and batch:
-                await self._process_batch(batch, loop)
+            # ── Fill batch up to batch_size or batch_timeout_s ────────────
+            while len(batch) < self.cfg.batch_size and not self._shutdown.is_set():
+                # Fast-path drain without awaiting
+                while len(batch) < self.cfg.batch_size and not self._queue.empty():
+                    try:
+                        batch.append(self._queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                if len(batch) >= self.cfg.batch_size:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    nxt = await asyncio.wait_for(self._queue.get(), timeout=remaining)
+                    batch.append(nxt)
+                except asyncio.TimeoutError:
+                    break
+
+            if batch:
+                try:
+                    await self._process_batch(batch, loop)
+                except Exception as e:
+                    log.error("Batch processing error: %s", e)
                 batch = []
-                deadline = time.monotonic() + self.cfg.batch_timeout_s
 
         # Drain remaining on shutdown
         while not self._queue.empty():
@@ -213,6 +263,10 @@ class EmbeddingEngine:
         for task, vec in zip(batch, embeddings):
             await self.vs.upsert(task.path, task.timestamp, vec)
 
+        # Persist promptly once queue drains so newly indexed vectors survive restarts
+        if self._queue.empty():
+            await self.vs.persist()
+
     # ── Governor monitor ──────────────────────────────────────────────────────
 
     async def _governor_monitor(self) -> None:
@@ -226,7 +280,8 @@ class EmbeddingEngine:
 
         while not self._shutdown.is_set():
             try:
-                reader, writer = await asyncio.open_unix_connection(str(gov_sock))
+                host, port = _parse_address(str(gov_sock))
+                reader, writer = await asyncio.open_connection(host, port)
                 async for line in reader:
                     try:
                         msg = json.loads(line.decode())
@@ -254,11 +309,18 @@ async def _read_frame(reader: asyncio.StreamReader) -> Optional[bytes]:
     return await reader.readexactly(length)
 
 
-def _remove_stale(path: Path) -> None:
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
+async def _write_frame(writer: asyncio.StreamWriter, obj: dict) -> None:
+    """Write one length-prefixed JSON frame."""
+    data = json.dumps(obj).encode("utf-8")
+    header = struct.pack("<I", len(data))
+    writer.write(header + data)
+    await writer.drain()
+
+
+def _parse_address(addr: str) -> tuple:
+    """Parse a 'host:port' string into (host, int(port))."""
+    host, port_str = addr.rsplit(":", 1)
+    return host, int(port_str)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -274,11 +336,17 @@ async def _main() -> None:
     engine = EmbeddingEngine(cfg)
 
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, lambda: asyncio.create_task(engine.shutdown()))
+    if sys.platform != "win32":
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, lambda: asyncio.create_task(engine.shutdown()))
+    # On Windows, Ctrl+C is handled automatically by asyncio.run()
 
     await engine.run()
 
 
 def main() -> None:
     asyncio.run(_main())
+
+
+if __name__ == "__main__":
+    main()
